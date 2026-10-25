@@ -26,6 +26,17 @@ public final class MonetSettings {
     public static final String SEED_INDEX = "_monet_seed_index";
     public static final String BASE_SEED = "_base_seed_color";
     public static final String SECONDARY_SEED = "_secondary_seed_color";
+    public static final String TERTIARY_SEED = "_tertiary_seed_color";
+    public static final String NEUTRAL_TEXT = "_monet_neutral_text";
+    public static final String MODE_SATURATION = "_monet_mode_saturation";
+    public static final String ACCENT_SATURATION = "_monet_accent_saturation";
+    public static final String BACKGROUND_SATURATION = "_monet_background_saturation";
+    public static final String[] LIGHT_SATURATION = {
+            "_monet_accent_saturation_light", "_monet_background_saturation_light"
+    };
+    public static final String[] DARK_SATURATION = {
+            "_monet_accent_saturation_dark", "_monet_background_saturation_dark"
+    };
     public static final String FIDELITY = "_fidelity_enabled";
     public static final String CONTRAST = "_contrast_level";
     public static final String CHROMA = "_chroma_boost";
@@ -40,13 +51,21 @@ public final class MonetSettings {
             VERSION, PALETTE_INDEX, SEED_INDEX, BASE_SEED, SECONDARY_SEED, FIDELITY,
             CONTRAST, CHROMA, HUE, TONE_LIGHT, TONE_DARK,
             "_chroma_accent1", "_chroma_accent2", "_chroma_accent3",
-            "_chroma_neutral1", "_chroma_neutral2"
+            "_chroma_neutral1", "_chroma_neutral2", TERTIARY_SEED, NEUTRAL_TEXT,
+            MODE_SATURATION, ACCENT_SATURATION, BACKGROUND_SATURATION,
+            "_monet_accent_saturation_light", "_monet_background_saturation_light",
+            "_monet_accent_saturation_dark", "_monet_background_saturation_dark"
     };
 
     public final String source;
     public final int style;
     public final Integer seedColor;
     public final Integer secondarySeed;
+    public final Integer tertiarySeed;
+    public final boolean neutralText;
+    public final boolean modeSaturation;
+    public final double accentSaturation;
+    public final double backgroundSaturation;
     public final boolean fidelity;
     public final Double contrast;
     public final double chroma;
@@ -56,12 +75,24 @@ public final class MonetSettings {
     public final int seedIndex;
     public final int paletteIndex;
     private final Double[] mPaletteChroma = new Double[5];
+    private final double[] mLightSaturation = new double[2];
+    private final double[] mDarkSaturation = new double[2];
 
     private MonetSettings(JSONObject json) {
         source = normalizeSource(json.optString(SOURCE, HOME));
         style = parseStyle(json.optString(STYLE, "TONAL_SPOT"));
         seedColor = parseColor(json.optString(SYSTEM_PALETTE, ""));
         secondarySeed = parseColor(json.optString(SECONDARY_SEED, ""));
+        tertiarySeed = parseColor(json.optString(TERTIARY_SEED, ""));
+        neutralText = json.optBoolean(NEUTRAL_TEXT, false);
+        modeSaturation = json.optBoolean(MODE_SATURATION, false);
+        accentSaturation = saturationNumber(json, ACCENT_SATURATION, 100);
+        backgroundSaturation = saturationNumber(json, BACKGROUND_SATURATION, 100);
+        for (int i = 0; i < 2; i++) {
+            double fallback = i == 0 ? accentSaturation : backgroundSaturation;
+            mLightSaturation[i] = saturationNumber(json, LIGHT_SATURATION[i], fallback);
+            mDarkSaturation[i] = saturationNumber(json, DARK_SATURATION[i], fallback);
+        }
         fidelity = json.optBoolean(FIDELITY, false);
         contrast = optionalNumber(json, CONTRAST, -1, 1);
         chroma = number(json, CHROMA, 0, 100);
@@ -99,6 +130,16 @@ public final class MonetSettings {
 
     public double paletteChroma(int index) {
         return mPaletteChroma[index] == null ? chroma : mPaletteChroma[index];
+    }
+
+    public double saturation(boolean background, boolean dark) {
+        if (!modeSaturation) return background ? backgroundSaturation : accentSaturation;
+        return (dark ? mDarkSaturation : mLightSaturation)[background ? 1 : 0];
+    }
+
+    private static double saturationNumber(JSONObject json, String key, double fallback) {
+        Double value = optionalNumber(json, key, 0, 200);
+        return value == null ? fallback : value;
     }
 
     public static String normalizeSource(String source) {

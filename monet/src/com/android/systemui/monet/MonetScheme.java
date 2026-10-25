@@ -20,6 +20,8 @@ import java.util.Optional;
 public final class MonetScheme {
     private final DynamicScheme mScheme;
     private final double mToneShift;
+    private final boolean mNeutralText;
+    private final TonalPalette mTextPalette = TonalPalette.fromHueAndChroma(0, 0);
     private final Map<String, DynamicColor> mColors = new HashMap<>();
 
     public MonetScheme(int seed, boolean dark, int style, double systemContrast,
@@ -31,15 +33,21 @@ public final class MonetScheme {
         DynamicScheme secondary = settings.secondarySeed == null ? primary
                 : new ColorScheme(rotateHue(settings.secondarySeed, settings.hue), dark,
                         effectiveStyle, contrast).getMaterialScheme();
+        TonalPalette tertiary = settings.tertiarySeed == null ? secondary.tertiaryPalette
+                : new ColorScheme(rotateHue(settings.tertiarySeed, settings.hue), dark,
+                        effectiveStyle, contrast).getMaterialScheme().primaryPalette;
+        double accentSaturation = settings.saturation(false, dark);
+        double backgroundSaturation = settings.saturation(true, dark);
         mScheme = new DynamicScheme(primary.sourceColorHct, primary.variant, dark, contrast,
                 primary.platform, primary.specVersion,
-                boost(primary.primaryPalette, settings.paletteChroma(0)),
-                boost(secondary.secondaryPalette, settings.paletteChroma(1)),
-                boost(secondary.tertiaryPalette, settings.paletteChroma(2)),
-                boost(primary.neutralPalette, settings.paletteChroma(3)),
-                boost(primary.neutralVariantPalette, settings.paletteChroma(4)),
+                tune(primary.primaryPalette, settings.paletteChroma(0), accentSaturation),
+                tune(secondary.secondaryPalette, settings.paletteChroma(1), accentSaturation),
+                tune(tertiary, settings.paletteChroma(2), accentSaturation),
+                tune(primary.neutralPalette, settings.paletteChroma(3), backgroundSaturation),
+                tune(primary.neutralVariantPalette, settings.paletteChroma(4), backgroundSaturation),
                 Optional.of(primary.errorPalette));
         mToneShift = dark ? settings.toneDark : settings.toneLight;
+        mNeutralText = settings.neutralText;
     }
 
     public DynamicScheme getMaterialScheme() {
@@ -57,27 +65,34 @@ public final class MonetScheme {
                 hct.getChroma(), hct.getTone()).toInt();
     }
 
-    private static TonalPalette boost(TonalPalette palette, double amount) {
-        return amount == 0 ? palette : TonalPalette.fromHueAndChroma(palette.getHue(),
-                Math.min(150, palette.getChroma() * (1 + amount / 100)));
+    private static TonalPalette tune(TonalPalette palette, double amount, double saturation) {
+        return amount == 0 && saturation == 100 ? palette
+                : TonalPalette.fromHueAndChroma(palette.getHue(),
+                        Math.min(150, palette.getChroma() * (1 + amount / 100) * saturation / 100));
     }
 
     private DynamicColor adjusted(DynamicColor original) {
-        if (original == null || mToneShift == 0) return original;
+        if (original == null || (mToneShift == 0 && !mNeutralText)) return original;
         DynamicColor cached = mColors.get(original.name);
         if (cached != null) return cached;
         DynamicColor background = original.background == null
                 ? null : original.background.apply(mScheme);
         DynamicColor secondBackground = original.secondBackground == null
                 ? null : original.secondBackground.apply(mScheme);
+        boolean hasContrast = background != null && original.contrastCurve != null
+                && original.contrastCurve.apply(mScheme) != null;
         DynamicColor.Builder builder = original.toBuilder()
                 .setTone(s -> MonetSettings.clamp(original.tone.apply(s) + mToneShift, 0, 100))
-                .setBackground(background == null ? null : s -> adjusted(background))
-                .setSecondBackground(secondBackground == null
-                        ? null : s -> adjusted(secondBackground))
-                .setContrastCurve(original.contrastCurve == null
-                        || original.contrastCurve.apply(mScheme) == null
-                        ? null : original.contrastCurve);
+                .setBackground(hasContrast ? s -> adjusted(background) : null)
+                .setSecondBackground(hasContrast && secondBackground != null
+                        ? s -> adjusted(secondBackground) : null)
+                .setContrastCurve(hasContrast ? original.contrastCurve : null);
+        if (mNeutralText && (original.name.startsWith("on_")
+                || original.name.startsWith("text_")
+                || original.name.equals("inverse_on_surface")
+                || original.name.equals("control_normal"))) {
+            builder.setPalette(s -> mTextPalette);
+        }
         if (original.toneDeltaPair != null) {
             builder.setToneDeltaPair(s -> {
                 ToneDeltaPair pair = original.toneDeltaPair.apply(s);
