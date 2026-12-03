@@ -16,19 +16,19 @@
 
 package com.android.mechanics.compose.modifier
 
-import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ApproachLayoutModifierNode
 import androidx.compose.ui.layout.ApproachMeasureScope
 import androidx.compose.ui.layout.Measurable
@@ -39,11 +39,15 @@ import androidx.compose.ui.node.DelegatingNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.util.fastCoerceAtLeast
 import androidx.compose.ui.util.fastCoerceAtMost
+import androidx.compose.ui.util.fastCoerceIn
+import androidx.compose.ui.util.fastIsFinite
 import com.android.mechanics.ManagedMotionValue
 import com.android.mechanics.debug.DebugMotionValueNode
 import com.android.mechanics.effects.RevealOnThreshold
@@ -108,8 +112,8 @@ private class VerticalTactileSurfaceRevealNode(
     // is called.
     private var lookAheadHeight by mutableFloatStateOf(Float.NaN)
     private var layoutOffsetY by mutableFloatStateOf(Float.NaN)
-    // Created lazily upon first lookahead and disposed in `onDetach`.
-    private var revealHeight: ManagedMotionValue? = null
+    private lateinit var revealHeight: ManagedMotionValue
+    private var debugNode: DebugMotionValueNode? = null
 
     /**
      * The [MotionDriver] that controls the parent's motion, used to determine the reveal
@@ -124,6 +128,12 @@ private class VerticalTactileSurfaceRevealNode(
     override fun onAttach() {
         motionDriver = findMotionDriver()
         motionBuilderContext = motionBuilderContext()
+        revealHeight =
+            motionDriver.maxHeightDriven(
+                spec = derivedStateOf(::spec)::value,
+                label = "TactileSurfaceReveal(${label.orEmpty()})",
+            )
+        debugNode = delegate(DebugMotionValueNode(revealHeight))
     }
 
     fun update(revealOnThreshold: RevealOnThreshold) {
@@ -131,27 +141,34 @@ private class VerticalTactileSurfaceRevealNode(
     }
 
     override fun onDetach() {
-        revealHeight?.dispose()
+        debugNode?.let { undelegate(it) }
+        debugNode = null
+        revealHeight.dispose()
+        lookAheadHeight = Float.NaN
+        layoutOffsetY = Float.NaN
     }
 
     private fun spec(): MotionSpec {
+        val targetHeight = lookAheadHeight
+        val start = layoutOffsetY
+        if (targetHeight.isNaN() || start.isNaN()) {
+            return MotionSpec.InitiallyUndefined
+        }
         return when (motionDriver.verticalState) {
             MotionDriver.State.MinValue -> {
                 motionBuilderContext.fixedSpatialValueSpec(0f)
             }
             MotionDriver.State.Transition -> {
-                // Cache the state read to avoid the performance cost of accessing it twice.
-                val start = layoutOffsetY
                 motionBuilderContext.spatialMotionSpec(Mapping.Zero) {
                     between(
                         start = start,
-                        end = start + lookAheadHeight,
+                        end = start + targetHeight,
                         effect = revealOnThreshold,
                     )
                 }
             }
             MotionDriver.State.MaxValue -> {
-                motionBuilderContext.fixedSpatialValueSpec(lookAheadHeight)
+                motionBuilderContext.fixedSpatialValueSpec(targetHeight)
             }
         }
     }
@@ -176,24 +193,12 @@ private class VerticalTactileSurfaceRevealNode(
         lookAheadHeight = targetHeight
         return layout(placeable.width, placeable.height) {
             layoutOffsetY = with(motionDriver) { driverOffset() }.y + deltaY
-
-            if (revealHeight == null) {
-                val maxHeightDriven =
-                    motionDriver.maxHeightDriven(
-                        spec = derivedStateOf(::spec)::value,
-                        label = "TactileSurfaceReveal(${label.orEmpty()})",
-                    )
-                revealHeight = maxHeightDriven
-                delegate(DebugMotionValueNode(maxHeightDriven))
-            }
-
             placeable.place(IntOffset.Zero)
         }
     }
 
     override fun isMeasurementApproachInProgress(lookaheadSize: IntSize): Boolean {
-        val revealHeight = revealHeight
-        return revealHeight != null &&
+        return !lookAheadHeight.isNaN() &&
             (motionDriver.verticalState == MotionDriver.State.Transition || !revealHeight.isStable)
     }
 
@@ -204,32 +209,40 @@ private class VerticalTactileSurfaceRevealNode(
         return measurable.measure(constraints).run {
             layout(width, height) {
                 placeWithLayer(IntOffset.Zero) {
-                    val revealHeight =
-                        constraints
-                            .constrainHeight(checkNotNull(revealHeight).output.roundToInt())
-                            .toFloat()
+                    val revealHeightOutput = validRevealHeightOrNull() ?: return@placeWithLayer
+                    val constrainedHeight =
+                        constraints.constrainHeight(revealHeightOutput.roundToInt()).toFloat()
 
-                    if (revealHeight != lookAheadHeight) {
-                        approachGraphicsLayer(revealHeight)
+                    if (constrainedHeight != lookAheadHeight) {
+                        approachGraphicsLayer(constrainedHeight)
                     }
                 }
             }
         }
     }
 
+    private fun validRevealHeightOrNull(): Float? {
+        val height = lookAheadHeight
+        if (height.isNaN()) return null
+        return revealHeight.output.takeIf { it.fastIsFinite() }?.fastCoerceIn(0f, height)
+    }
+
     private fun GraphicsLayerScope.approachGraphicsLayer(revealHeight: Float) {
         translationY = (revealHeight - lookAheadHeight) / 2f
         clip = true
-        shape = GenericShape { placeableSize, _ ->
-            val rect = Rect(Offset(0f, -translationY), Size(placeableSize.width, revealHeight))
-            val cornerMaxSize = revealOnThreshold.cornerMaxSize.toPx()
+        val cornerMaxSize = revealOnThreshold.cornerMaxSize.toPx()
+        val radius =
             if (cornerMaxSize != 0f) {
-                val radius = (revealHeight / 2f).fastCoerceAtMost(cornerMaxSize)
-                addRoundRect(RoundRect(rect, CornerRadius(radius)))
+                (revealHeight / 2f).fastCoerceAtMost(cornerMaxSize)
             } else {
-                addRect(rect)
+                0f
             }
-        }
+        shape =
+            TactileSurfaceRevealShape(
+                offsetY = -translationY,
+                heightRevealed = revealHeight,
+                radius = radius,
+            )
         val fullyVisibleMinHeight = revealOnThreshold.minSize.toPx()
         if (fullyVisibleMinHeight != 0f) {
             val revealAlpha = (revealHeight / fullyVisibleMinHeight).fastCoerceAtLeast(0f)
@@ -237,6 +250,31 @@ private class VerticalTactileSurfaceRevealNode(
                 alpha = revealAlpha
                 compositingStrategy = CompositingStrategy.ModulateAlpha
             }
+        }
+    }
+}
+
+private data class TactileSurfaceRevealShape(
+    private val offsetY: Float,
+    private val heightRevealed: Float,
+    private val radius: Float,
+) : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density,
+    ): Outline {
+        val rect =
+            Rect(
+                left = 0f,
+                top = offsetY,
+                right = size.width,
+                bottom = offsetY + heightRevealed,
+            )
+        return if (radius > 0f) {
+            Outline.Rounded(RoundRect(rect, CornerRadius(radius)))
+        } else {
+            Outline.Rectangle(rect)
         }
     }
 }

@@ -34,7 +34,8 @@ import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.util.fastCoerceAtLeast
+import androidx.compose.ui.util.fastCoerceIn
+import androidx.compose.ui.util.fastIsFinite
 import com.android.mechanics.ManagedMotionValue
 import com.android.mechanics.debug.DebugMotionValueNode
 import com.android.mechanics.effects.FixedValue
@@ -72,8 +73,8 @@ private class FadeContentRevealNode(val deltaY: Float, private val label: String
     // is called.
     private var lookAheadHeight by mutableFloatStateOf(Float.NaN)
     private var layoutOffsetY by mutableFloatStateOf(Float.NaN)
-    // Created lazily upon first lookahead and disposed in `onDetach`.
-    private var revealAlpha: ManagedMotionValue? = null
+    private lateinit var revealAlpha: ManagedMotionValue
+    private var debugNode: DebugMotionValueNode? = null
 
     /**
      * The [MotionDriver] that controls the parent's motion, used to determine the reveal
@@ -88,20 +89,35 @@ private class FadeContentRevealNode(val deltaY: Float, private val label: String
     override fun onAttach() {
         motionDriver = findMotionDriver()
         motionBuilderContext = motionBuilderContext()
+        revealAlpha =
+            motionDriver.maxHeightDriven(
+                spec = derivedStateOf(::spec)::value,
+                label = "FadeContentReveal(${label.orEmpty()})",
+            )
+        debugNode = delegate(DebugMotionValueNode(revealAlpha))
     }
 
     override fun onDetach() {
-        revealAlpha?.dispose()
+        debugNode?.let { undelegate(it) }
+        debugNode = null
+        revealAlpha.dispose()
+        lookAheadHeight = Float.NaN
+        layoutOffsetY = Float.NaN
     }
 
     private fun spec(): MotionSpec {
+        val targetHeight = lookAheadHeight
+        val start = layoutOffsetY
+        if (targetHeight.isNaN() || start.isNaN()) {
+            return MotionSpec.InitiallyUndefined
+        }
         return when (motionDriver.verticalState) {
             MotionDriver.State.MinValue -> {
                 motionBuilderContext.fixedEffectsValueSpec(0f)
             }
             MotionDriver.State.Transition -> {
                 motionBuilderContext.effectsMotionSpec(Mapping.Zero) {
-                    after(layoutOffsetY + lookAheadHeight, FixedValue.One)
+                    after(start + targetHeight, FixedValue.One)
                 }
             }
             MotionDriver.State.MaxValue -> {
@@ -130,24 +146,12 @@ private class FadeContentRevealNode(val deltaY: Float, private val label: String
         lookAheadHeight = targetHeight
         return layout(placeable.width, placeable.height) {
             layoutOffsetY = with(motionDriver) { driverOffset() }.y + deltaY
-
-            if (revealAlpha == null) {
-                val maxHeightDriven =
-                    motionDriver.maxHeightDriven(
-                        spec = derivedStateOf(::spec)::value,
-                        label = "FadeContentReveal(${label.orEmpty()})",
-                    )
-                revealAlpha = maxHeightDriven
-                delegate(DebugMotionValueNode(maxHeightDriven))
-            }
-
             placeable.place(IntOffset.Zero)
         }
     }
 
     override fun isMeasurementApproachInProgress(lookaheadSize: IntSize): Boolean {
-        val revealAlpha = revealAlpha
-        return revealAlpha != null &&
+        return !lookAheadHeight.isNaN() &&
             (motionDriver.verticalState == MotionDriver.State.Transition || !revealAlpha.isStable)
     }
 
@@ -158,9 +162,10 @@ private class FadeContentRevealNode(val deltaY: Float, private val label: String
         return measurable.measure(constraints).run {
             layout(width, height) {
                 placeWithLayer(IntOffset.Zero) {
-                    val revealAlpha = checkNotNull(revealAlpha).output.fastCoerceAtLeast(0f)
-                    if (revealAlpha < 1f) {
-                        alpha = revealAlpha
+                    val revealAlphaOutput =
+                        revealAlpha.output.takeIf { it.fastIsFinite() }?.fastCoerceIn(0f, 1f)
+                    if (revealAlphaOutput != null && revealAlphaOutput < 1f) {
+                        alpha = revealAlphaOutput
                         compositingStrategy = CompositingStrategy.ModulateAlpha
                     }
                 }
