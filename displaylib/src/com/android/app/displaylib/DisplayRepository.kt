@@ -439,18 +439,8 @@ constructor(
     override fun getDisplay(displayId: Int): Display? {
         val cachedDisplay = getCachedDisplay(displayId)
         if (cachedDisplay != null) return cachedDisplay
-        // cachedDisplay could be null for 2 reasons:
-        // 1. the displayId is being mapped to a display in the background, but the binder call is
-        // not done
-        // 2. the display is not there
-        // In case of option one, let's get it synchronously from display manager to make sure for
-        // this to be consistent.
-        return if (displayIds.value.contains(displayId)) {
-            traceSection("$TAG#getDisplayFallbackToDisplayManager") {
-                getDisplayFromDisplayManager(displayId)
-            }
-        } else {
-            null
+        return traceSection("$TAG#getDisplayFallbackToDisplayManager") {
+            getDisplayFromDisplayManager(displayId)
         }
     }
 

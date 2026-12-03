@@ -200,10 +200,17 @@ constructor(
                 }
             }
             .stateInTraced(
-                "allowed displays for $debugName",
-                bgApplicationScope,
-                SharingStarted.WhileSubscribed(),
-                setOf(Display.DEFAULT_DISPLAY),
+                name = "allowed displays for $debugName",
+                scope = bgApplicationScope,
+                started = SharingStarted.WhileSubscribed(),
+                initialValue =
+                    if (lifecycleManager == null) {
+                        displayRepository.displayIds.value
+                    } else {
+                        displayRepository.displayIds.value.intersect(
+                            lifecycleManager.displayIds.value
+                        )
+                    },
             )
 
     init {
@@ -223,10 +230,11 @@ constructor(
             val toRemove = perDisplayInstances.keys - displayIds
             toRemove.forEach { displayId ->
                 Log.d(TAG, "<$debugName> destroying instance for displayId=$displayId.")
-                perDisplayInstances.remove(displayId)?.let { instance ->
-                    (instanceProvider as? PerDisplayInstanceProviderWithTeardown)?.destroyInstance(
-                        instance
-                    )
+                synchronized(this) {
+                    perDisplayInstances.remove(displayId)?.let { instance ->
+                        (instanceProvider as? PerDisplayInstanceProviderWithTeardown)
+                            ?.destroyInstance(instance)
+                    }
                 }
             }
         }
@@ -250,14 +258,9 @@ constructor(
             return null
         }
 
-        // Let's not let this method return the new instance until the possible setup for it was
-        // executed.
-        // There is no need to synchronize the other accesses to the map as it's already a
-        // concurrent one.
-        return synchronized(this) {
-            var newlyCreated = false
-            // If it doesn't exist, create it and put it in the map.
-            val instance =
+        var newlyCreated = false
+        val instance =
+            synchronized(this) {
                 perDisplayInstances.computeIfAbsent(displayId) { key ->
                     Log.d(
                         TAG,
@@ -276,18 +279,18 @@ constructor(
                     newlyCreated = true
                     instance
                 }
-
-            if (
-                newlyCreated &&
-                    instance != null &&
-                    instanceProvider is PerDisplayInstanceProviderWithSetup
-            ) {
-                traceSection({ "setting up instance of $debugName for displayId=$displayId" }) {
-                    instanceProvider.setupInstance(instance)
-                }
             }
-            instance
+
+        if (
+            newlyCreated &&
+                instance != null &&
+                instanceProvider is PerDisplayInstanceProviderWithSetup
+        ) {
+            traceSection({ "setting up instance of $debugName for displayId=$displayId" }) {
+                instanceProvider.setupInstance(instance)
+            }
         }
+        return instance
     }
 
     @AssistedFactory
