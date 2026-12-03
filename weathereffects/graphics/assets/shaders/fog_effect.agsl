@@ -51,14 +51,14 @@ vec4 main(float2 fragCoord) {
     float2 uv = transformPoint(transformMatrixWeather, fragCoord) / screenSize;
     uv.y /= screenAspectRatio;
 
-    // Load background and foreground.
-    vec4 fgd = foreground.eval(adjustedCoord);
+    float fgdAlpha = foreground.eval(adjustedCoord).a;
     vec4 bgd = background.eval(adjustedCoord);
 
     // Adjusts contrast and brightness.
     float noise = 0.025 * triangleNoise(fragCoord.xy + vec2(12.31, 1024.1241));
     bgd.rgb = imageRangeConversion(bgd.rgb, 0.8, 0.02, noise, intensity);
-    fgd.rgb = imageRangeConversion(fgd.rgb, 0.8, 0.02, noise, intensity);
+
+    vec4 fgd = vec4(bgd.rgb * fgdAlpha, fgdAlpha);
 
     // Blend them with constant solid fog color.
     bgd.rgb = mix(bgd.rgb, fogScrimColor, 0.14 * intensity * bgd.a);
