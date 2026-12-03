@@ -41,8 +41,7 @@ object ChangeSegmentHandlers {
     val PreventDirectionChangeWithinCurrentSegment: OnChangeSegmentHandler =
         { currentSegment, newInput, newDirection ->
             currentSegment.takeIf {
-                newDirection != currentSegment.direction &&
-                    it.isValidForInput(newInput, currentSegment.direction)
+                newDirection != it.direction && newInput in it.range
             }
         }
 

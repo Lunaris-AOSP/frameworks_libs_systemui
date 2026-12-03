@@ -25,8 +25,6 @@ import androidx.compose.runtime.mutableStateSetOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.util.trace
-import androidx.compose.ui.util.traceValue
 import com.android.mechanics.MotionValue.Companion.StableThresholdSpatial
 import com.android.mechanics.debug.DebugInspector
 import com.android.mechanics.debug.FrameData
@@ -39,9 +37,6 @@ import com.android.mechanics.spec.SegmentData
 import com.android.mechanics.spec.SegmentKey
 import com.android.mechanics.spec.SemanticKey
 import com.android.mechanics.spring.SpringState
-import java.util.concurrent.atomic.AtomicInteger
-import kotlin.time.Duration
-import kotlin.time.measureTime
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.flow.first
@@ -82,36 +77,6 @@ class MotionValueCollection(
     }
 
     /**
-     * Conditionally wraps the execution of a [block] in a performance trace.
-     *
-     * The primary advantage of this helper is lazy evaluation. The trace message from
-     * [onTraceStart] is not computed and no `try-finally` block is entered unless tracing is
-     * [enabled]. This helps to avoid performance penalties in production builds where tracing is
-     * often turned off.
-     *
-     * @param enabled A boolean flag to enable or disable tracing.
-     * @param onTraceStart A lambda that returns the trace section name. Only invoked if [enabled]
-     *   is true.
-     * @param onTraceEnd A lambda that executes after the block has finished. Only invoked if
-     *   [enabled] is true.
-     * @param block The code block to be executed and traced.
-     */
-    private inline fun trace(
-        enabled: Boolean,
-        onTraceStart: () -> String,
-        onTraceEnd: (Duration) -> Unit = {},
-        block: () -> Unit,
-    ) {
-        if (enabled) {
-            val duration = measureTime { trace(sectionName = onTraceStart(), block = block) }
-
-            onTraceEnd(duration)
-        } else {
-            block()
-        }
-    }
-
-    /**
      * Keeps the all created [ManagedMotionValue]'s animated output running.
      *
      * Clients must call [keepRunning], and keep the coroutine running while any of the created
@@ -144,43 +109,26 @@ class MotionValueCollection(
                     withFrameNanos { frameTimeNanos ->
                         frameCount++
 
-                        trace(
-                            enabled = isTraceEnabled,
-                            onTraceStart = {
-                                val prefix = "MotionValueCollection($label)"
-                                val unstable = managedComputations.count { !it.isStable }
-                                val all = managedComputations.size
-                                traceValue("$prefix:unstable", unstable.toLong())
-                                traceValue("$prefix:all", all.toLong())
+                        lastFrameTimeNanos = currentAnimationTimeNanos
+                        lastInput = currentInput
+                        lastDirection = currentDirection
+                        lastGestureDragOffset = currentGestureDragOffset
 
-                                "$prefix withFrameNanos f:$frameCount ($unstable/$all)"
-                            },
-                            onTraceEnd = {
-                                val prefix = "MotionValueCollection($label)"
-                                traceValue("$prefix:duration", it.inWholeMicroseconds)
-                            },
+                        currentAnimationTimeNanos = frameTimeNanos
+                        currentInput = input.invoke()
+                        currentDirection = gestureContext.direction
+                        currentGestureDragOffset = gestureContext.dragOffset
+
+                        if (
+                            lastInput != currentInput ||
+                                lastDirection != currentDirection ||
+                                lastGestureDragOffset != currentGestureDragOffset
                         ) {
-                            lastFrameTimeNanos = currentAnimationTimeNanos
-                            lastInput = currentInput
-                            lastDirection = currentDirection
-                            lastGestureDragOffset = currentGestureDragOffset
-
-                            currentAnimationTimeNanos = frameTimeNanos
-                            currentInput = input.invoke()
-                            currentDirection = gestureContext.direction
-                            currentGestureDragOffset = gestureContext.dragOffset
-
-                            if (
-                                lastInput != currentInput ||
-                                    lastDirection != currentDirection ||
-                                    lastGestureDragOffset != currentGestureDragOffset
-                            ) {
+                            scheduleNextFrame = true
+                        }
+                        managedComputations.forEach {
+                            if (it.onFrameStart(isAnimatingUninterrupted)) {
                                 scheduleNextFrame = true
-                            }
-                            managedComputations.forEach {
-                                if (it.onFrameStart(isAnimatingUninterrupted)) {
-                                    scheduleNextFrame = true
-                                }
                             }
                         }
                     }
@@ -263,10 +211,6 @@ class MotionValueCollection(
         managedComputations.remove(toDispose)
         toDispose.onDeactivate()
     }
-
-    companion object {
-        var isTraceEnabled: Boolean = false
-    }
 }
 
 internal class ManagedMotionComputation(
@@ -313,7 +257,8 @@ internal class ManagedMotionComputation(
     }
 
     override fun debugInspector(): DebugInspector {
-        if (debugInspectorRefCount.getAndIncrement() == 0) {
+        debugInspectorRefCount++
+        if (debugInspectorRefCount == 1) {
             debugInspector =
                 DebugInspector(
                     FrameData(
@@ -335,10 +280,11 @@ internal class ManagedMotionComputation(
         return checkNotNull(debugInspector)
     }
 
-    private var debugInspectorRefCount = AtomicInteger(0)
+    private var debugInspectorRefCount = 0
 
     private fun onDisposeDebugInspector() {
-        if (debugInspectorRefCount.decrementAndGet() == 0) {
+        debugInspectorRefCount--
+        if (debugInspectorRefCount == 0) {
             debugInspector = null
         }
     }
@@ -392,6 +338,13 @@ internal class ManagedMotionComputation(
 
     var debugInspector: DebugInspector? = null
 
+    protected override fun snapToInput() {
+        super.snapToInput()
+        lastComputedValues = currentComputedValues
+        lastSpringState = currentSpringState
+        directMappedVelocity = 0f
+    }
+
     fun onActivate() {
         capturedComputedValues = currentComputedValues
         capturedSpringState = currentSpringState
@@ -412,8 +365,9 @@ internal class ManagedMotionComputation(
     fun onFrameStart(isAnimatingUninterrupted: Boolean): Boolean {
         spec = specProvider.invoke()
         if (isSameSegmentAndAtRest) {
-            outputTarget = lastSegment.mapping.map(currentInput)
-            output = outputTarget
+            val newOutputTarget = lastSegment.mapping.map(currentInput)
+            outputTarget = newOutputTarget
+            output = newOutputTarget
             isStable = true
         } else {
             lastComputedValues = capturedComputedValues
@@ -422,8 +376,9 @@ internal class ManagedMotionComputation(
             capturedComputedValues = currentComputedValues
             capturedSpringState = currentSpringState
 
-            outputTarget = capturedComputedValues.segment.mapping.map(currentInput)
-            output = outputTarget + capturedSpringState.displacement
+            val newOutputTarget = capturedComputedValues.segment.mapping.map(currentInput)
+            outputTarget = newOutputTarget
+            output = newOutputTarget + capturedSpringState.displacement
             isStable = capturedSpringState == SpringState.AtRest
         }
 
@@ -446,8 +401,11 @@ internal class ManagedMotionComputation(
                 )
         }
 
-        return lastSpringState != capturedSpringState ||
-            lastComputedValues != capturedComputedValues
+        return if (isSameSegmentAndAtRest) {
+            false
+        } else {
+            lastSpringState != capturedSpringState || lastComputedValues != capturedComputedValues
+        }
     }
 
     fun wantWakeup(): Boolean {
